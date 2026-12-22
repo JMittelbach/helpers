@@ -44,22 +44,4 @@ END {
 
 mv "$TMP_FILE" "$RC_FILE"
 
-echo "Alias added/updated in $RC_FILE"
-
-auto_sourced=false
-if [[ "$RC_FILE" == "$HOME/.zshrc" && -n "${ZSH_VERSION:-}" ]]; then
-  # shellcheck disable=SC1090
-  source "$RC_FILE"
-  auto_sourced=true
-fi
-if [[ "$RC_FILE" == "$HOME/.bashrc" && -n "${BASH_VERSION:-}" ]]; then
-  # shellcheck disable=SC1090
-  source "$RC_FILE"
-  auto_sourced=true
-fi
-
-if [[ "$auto_sourced" == true ]]; then
-  echo "Config sourced in current shell. Try: tokens --help"
-else
-  echo "Open a new terminal or run: source $RC_FILE"
-fi
+echo "Alias added/updated in $RC_FILE. Open a new terminal or run: source $RC_FILE"

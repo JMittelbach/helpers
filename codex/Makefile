@@ -1,16 +1,15 @@
-.PHONY: help run install-alias check-login
+.PHONY: help run test install-alias
 
 help:
-	@echo "Targets:"
-	@echo "  make run          - Run local Codex usage report"
-	@echo "  make check-login  - Check if Codex CLI is logged in"
-	@echo "  make install-alias - Optional: set alias 'tokens' in .zshrc/.bashrc"
+	@echo "make run            show the tokens report"
+	@echo "make test           run the offline tests"
+	@echo "make install-alias  add 'alias tokens=...' to ~/.zshrc or ~/.bashrc"
 
 run:
 	./codex_usage.py
 
-check-login:
-	codex login status
+test:
+	python3 -B -m unittest discover -p 'test_*.py'
 
 install-alias:
 	./install_alias.sh

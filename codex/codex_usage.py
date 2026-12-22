@@ -1,19 +1,21 @@
 #!/usr/bin/env python3
+"""tokens: weekly Codex and Claude Code quotas with local token history."""
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
 import datetime as dt
 import glob
-import hashlib
 import json
 import math
 import os
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
-import urllib.request
+
+# Network, hashing and thread modules are imported only where needed, so the
+# usual cached run does not pay for them.
+
+__version__ = "1.0.0"
 
 AUTH_PATH = os.path.expanduser("~/.codex/auth.json")
 SESSIONS_DIR = os.path.expanduser("~/.codex/sessions")
@@ -26,6 +28,11 @@ CODEX_USAGE_URLS = (
     "https://chatgpt.com/backend-api/wham/usage",
     "https://chatgpt.com/backend-api/api/codex/usage",
 )
+
+
+def cache_location(name):
+    # Resolved per call so a changed HOME (as in the tests) is respected.
+    return os.path.join(os.path.expanduser("~/.cache/codex-usage"), name)
 
 
 def fmt_int(value):
@@ -229,6 +236,7 @@ def credit_reference(balance, account_id, cache_path):
     """Track the highest observed balance separately for each account."""
     if not account_id:
         return None
+    import hashlib
     key = hashlib.sha256(str(account_id).encode()).hexdigest()
     saved = read_json(cache_path)
     previous = finite_number(saved.get(key))
@@ -242,10 +250,11 @@ def save_json(cache_path, saved):
     directory = os.path.dirname(os.path.abspath(cache_path))
     temporary = None
     try:
+        import tempfile
         os.makedirs(directory, exist_ok=True)
         with tempfile.NamedTemporaryFile(mode="w", dir=directory, delete=False) as handle:
             temporary = handle.name
-            json.dump(saved, handle)
+            json.dump(saved, handle, separators=(",", ":"))
         os.replace(temporary, cache_path)
     except OSError:
         return None
@@ -276,7 +285,7 @@ def print_credits(body, total=None, cache_path=None, width=80):
             return
     reference = total
     if reference is None:
-        cache_path = cache_path or os.path.expanduser("~/.cache/codex-usage/credits.json")
+        cache_path = cache_path or cache_location("credits.json")
         reference = credit_reference(max(0, balance), payload.get("account_id"), cache_path)
     if reference is not None and reference > 0:
         percent = max(0.0, min(100.0, (1 - balance / reference) * 100))
@@ -336,6 +345,8 @@ def auth_headers(access_token, account_id):
 
 
 def fetch_codex_usage():
+    import urllib.request
+
     access_token, account_id = read_auth()
 
     for url in CODEX_USAGE_URLS:
@@ -516,29 +527,62 @@ def read_json(path):
         return {}
 
 
-def local_token_stats(days=7):
-    stats = empty_stats(days)
-    # Session logs can be many GB. Reuse daily totals only for unchanged files.
-    cache_path = os.path.expanduser("~/.cache/codex-usage/daily-v1.json")
-    cached = read_json(cache_path)
-    updated = {}
-    for path in glob.iglob(os.path.join(SESSIONS_DIR, "**", "*.jsonl"), recursive=True):
+def jsonl_files(root):
+    """Yield (path, stat key) for every .jsonl file below root.
+
+    os.scandir avoids the pattern matching of a recursive glob, which matters
+    with thousands of session files.
+    """
+    stack = [root]
+    while stack:
         try:
-            stat = os.stat(path)
-            key = f"{stat.st_dev}:{stat.st_ino}:{stat.st_size}:{stat.st_mtime_ns}"
-            totals = cached.get(key)
-            if not isinstance(totals, dict) or not all(
-                isinstance(n, int) and n >= 0 for n in totals.values()
-            ):
-                totals = codex_session_days(path)
+            entries = os.scandir(stack.pop())
         except OSError:
             continue
+        with entries:
+            for entry in entries:
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append(entry.path)
+                    elif entry.name.endswith(".jsonl"):
+                        stat = entry.stat()
+                        yield entry.path, (f"{stat.st_dev}:{stat.st_ino}:"
+                                           f"{stat.st_size}:{stat.st_mtime_ns}")
+                except OSError:
+                    continue
+
+
+def add_daily(stats, totals):
+    """Add {iso day: count} totals to the window and all-time sums."""
+    stats["all_time"] += sum(totals.values())
+    window = stats["_iso"]
+    for iso, count in totals.items():
+        day = window.get(iso)
+        if day is not None:
+            stats["daily"][day] += count
+
+
+def local_token_stats(days=7):
+    stats = empty_stats(days)
+    stats["_iso"] = {day.isoformat(): day for day in stats["daily"]}
+    # Session logs can be many GB. Reuse daily totals only for unchanged files.
+    cache_file = cache_location("daily-v1.json")
+    cached = read_json(cache_file)
+    updated = {}
+    for path, key in jsonl_files(SESSIONS_DIR):
+        totals = cached.get(key)
+        if not isinstance(totals, dict) or not all(
+            isinstance(n, int) and n >= 0 for n in totals.values()
+        ):
+            try:
+                totals = codex_session_days(path)
+            except OSError:
+                continue
         updated[key] = totals
-        stats["all_time"] += sum(totals.values())
-        for day in stats["daily"]:
-            stats["daily"][day] += totals.get(day.isoformat(), 0)
-    if updated != cached:
-        save_json(cache_path, updated)
+        add_daily(stats, totals)
+    if updated.keys() != cached.keys():
+        save_json(cache_file, updated)
+    del stats["_iso"]
     return finish_stats(stats)
 
 
@@ -633,40 +677,62 @@ def claude_quota():
     return claude_week(snapshot.get("utilization"), f"Cache {stamp}")
 
 
+def claude_transcript_messages(path):
+    """Return {message id: [tokens, iso day]} for one Claude transcript."""
+    messages = {}
+    with open(path, "rb") as handle:
+        for line in handle:
+            if b'"usage"' not in line:
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(obj, dict) or obj.get("type") != "assistant":
+                continue
+            message = obj.get("message")
+            usage = first_value(message, "usage")
+            key = first_value(message, "id") or obj.get("requestId") or obj.get("uuid")
+            if not isinstance(usage, dict) or not isinstance(key, str):
+                continue
+            total = sum(max(0, as_int(usage.get(k)) or 0) for k in (
+                "input_tokens", "output_tokens", "cache_read_input_tokens",
+                "cache_creation_input_tokens",
+            ))
+            # One Claude response may be logged once per content block.
+            if total > messages.get(key, (0, None))[0]:
+                messages[key] = [total, event_time(obj, path).date().isoformat()]
+    return messages
+
+
 def claude_token_stats(days=7):
     stats = empty_stats(days)
+    # Per-file message totals are reused for unchanged transcripts. Message
+    # ids are kept so a response copied into another transcript counts once.
+    cache_file = cache_location("claude-v1.json")
+    cached = read_json(cache_file)
+    updated = {}
     messages = {}
-    pattern = os.path.join(CLAUDE_DIR, "projects", "**", "*.jsonl")
-    for path in glob.iglob(pattern, recursive=True):
-        try:
-            with open(path, "rb") as handle:
-                for line in handle:
-                    if b'"usage"' not in line:
-                        continue
-                    try:
-                        obj = json.loads(line)
-                    except ValueError:
-                        continue
-                    if not isinstance(obj, dict) or obj.get("type") != "assistant":
-                        continue
-                    message = obj.get("message")
-                    usage = first_value(message, "usage")
-                    key = first_value(message, "id") or obj.get("requestId") or obj.get("uuid")
-                    if not isinstance(usage, dict) or not isinstance(key, str):
-                        continue
-                    total = sum(max(0, as_int(usage.get(k)) or 0) for k in (
-                        "input_tokens", "output_tokens", "cache_read_input_tokens",
-                        "cache_creation_input_tokens",
-                    ))
-                    # One Claude response may be logged once per content block.
-                    if total > messages.get(key, (0, None))[0]:
-                        messages[key] = total, event_time(obj, path).date()
-        except OSError:
-            continue
-    for total, day in messages.values():
-        stats["all_time"] += total
-        if day in stats["daily"]:
-            stats["daily"][day] += total
+    for path, key in jsonl_files(os.path.join(CLAUDE_DIR, "projects")):
+        found = cached.get(key)
+        if not isinstance(found, dict):
+            try:
+                found = claude_transcript_messages(path)
+            except OSError:
+                continue
+        updated[key] = found
+        for message, entry in found.items():
+            if (isinstance(entry, list) and len(entry) == 2
+                    and entry[0] > messages.get(message, (0, None))[0]):
+                messages[message] = entry
+    if updated.keys() != cached.keys():
+        save_json(cache_file, updated)
+    stats["_iso"] = {day.isoformat(): day for day in stats["daily"]}
+    totals = {}
+    for total, iso in messages.values():
+        totals[iso] = totals.get(iso, 0) + total
+    add_daily(stats, totals)
+    del stats["_iso"]
     return finish_stats(stats)
 
 
@@ -773,10 +839,17 @@ def codex_quota():
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Weekly quotas and local token history")
-    parser.add_argument("--credits-total", type=positive_number,
+    parser = argparse.ArgumentParser(
+        prog="tokens",
+        description="Weekly Codex and Claude Code quotas with local token history.",
+        epilog="Set NO_COLOR=1 to disable colors. Caches live in ~/.cache/codex-usage.",
+    )
+    parser.add_argument("--credits-total", type=positive_number, metavar="N",
                         help="reference credit total for the used percentage")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     args = parser.parse_args()
+    from concurrent.futures import ThreadPoolExecutor
+
     with ThreadPoolExecutor(max_workers=2) as pool:
         codex = pool.submit(codex_quota)
         claude = pool.submit(claude_quota)
