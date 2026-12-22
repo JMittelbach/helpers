@@ -94,7 +94,7 @@ class CreditsTests(unittest.TestCase):
         with patch.object(usage, 'fetch_codex_usage', return_value=(200, {},
                 '{"credits":{"balance":"50"},"rate_limit":{"primary_window":{"used_percent":10}}}')), \
              patch.object(usage, 'local_token_stats', return_value=stats), \
-             patch.object(usage, 'claude_quota', return_value=(17, 3600, 'Live')), \
+             patch.object(usage, 'claude_quota', return_value=(None, [('7d', 17, 3600)], 'Live')), \
              patch.object(usage, 'claude_token_stats', return_value=stats), \
              patch('sys.argv', ['tokens', '--credits-total', '100']), \
              contextlib.redirect_stdout(io.StringIO()) as output:
@@ -114,22 +114,46 @@ class DashboardTests(unittest.TestCase):
                               "resets_at": "2026-01-01T01:00:00Z"},
             }},
         }}
+        config = {"oauthAccount": {"organizationType": "claude_team"}}
         with patch.object(usage, "claude_binary", return_value="/test/claude"), \
+             patch.object(usage, "read_json", return_value=config), \
              patch.object(usage.subprocess, "run") as run, \
              patch.object(usage.time, "time", return_value=1767225600):
             run.return_value.stdout = "warning\n" + json.dumps(reply)
-            self.assertEqual(usage.claude_quota(), (32.4, 3600, "Live"))
+            self.assertEqual(usage.claude_quota(),
+                             ("Team", [("5h", 85, None), ("7d", 32.4, 3600)], "Live"))
         request = json.loads(run.call_args.kwargs["input"])
         self.assertEqual(request["type"], "control_request")
         self.assertEqual(request["request"]["subtype"], "get_usage")
         self.assertIn("--no-session-persistence", run.call_args.args[0])
 
-    def test_only_overall_weekly_limit_is_used(self):
+    def test_claude_session_and_overall_weekly_windows(self):
         limits = {"limits": [{"kind": "session", "percent": 77},
                              {"kind": "weekly_scoped", "percent": 80},
                              {"kind": "weekly_all", "percent": 10}]}
-        self.assertEqual(usage.claude_week(limits, "Live"), (10, None, "Live"))
-        self.assertIsNone(usage.claude_week({"five_hour": {"utilization": 1}}, "Live")[0])
+        self.assertEqual(usage.claude_windows(limits), [("5h", 77, None), ("7d", 10, None)])
+        self.assertEqual(usage.claude_windows({"five_hour": {"utilization": 1}}),
+                         [("5h", 1, None)])
+        self.assertEqual(usage.claude_windows({"five_hour": None, "seven_day": None}), [])
+
+    def test_plan_names(self):
+        self.assertEqual(usage.plan_name("pro"), "Pro")
+        self.assertEqual(usage.plan_name("claude_team"), "Team")
+        self.assertIsNone(usage.plan_name(None))
+        account = {"organizationType": "claude_max", "userRateLimitTier": "default_claude_max_20x"}
+        self.assertEqual(usage.claude_plan({"oauthAccount": account}), "Max 20x")
+        self.assertIsNone(usage.claude_plan({}))
+
+    def test_codex_windows_follow_the_plan(self):
+        week = {"used_percent": 54, "limit_window_seconds": 604800, "reset_after_seconds": 60}
+        five = {"used_percent": 20, "limit_window_seconds": 18000, "reset_after_seconds": 30}
+        pro = {"plan_type": "pro", "rate_limit": {"primary_window": week, "secondary_window": None}}
+        plus = {"plan_type": "plus", "rate_limit": {"primary_window": five, "secondary_window": week}}
+        with patch.object(usage, "fetch_codex_usage", return_value=(200, {}, json.dumps(pro))):
+            self.assertEqual(usage.codex_quota()[0], ("Pro", [("7d", 54.0, 60)], "Live"))
+        with patch.object(usage, "fetch_codex_usage", return_value=(200, {}, json.dumps(plus))):
+            self.assertEqual(usage.codex_quota()[0],
+                             ("Plus", [("5h", 20.0, 30), ("7d", 54.0, 60)], "Live"))
 
     def test_cache_requires_same_account_and_current_window(self):
         window = {"utilization": 29, "resets_at": "2026-01-01T01:00:00Z"}
@@ -139,14 +163,14 @@ class DashboardTests(unittest.TestCase):
         with patch.object(usage, "fetch_claude_usage", side_effect=OSError), \
              patch.object(usage, "read_json", return_value=config), \
              patch.object(usage.time, "time", return_value=1767225600):
-            used, reset, source = usage.claude_quota()
-            self.assertEqual((used, reset), (29, 3600))
+            plan, windows, source = usage.claude_quota()
+            self.assertEqual(windows, [("7d", 29, 3600)])
             self.assertIn("Cache", source)
             snapshot["accountUuid"] = "b"
-            self.assertIsNone(usage.claude_quota()[0])
+            self.assertEqual(usage.claude_quota()[1], [])
             snapshot["accountUuid"] = "a"
             window["resets_at"] = "2025-12-31T23:59:59Z"
-            self.assertIsNone(usage.claude_quota()[0])
+            self.assertEqual(usage.claude_quota()[1], [])
 
     def test_claude_counts_each_response_once_across_transcripts(self):
         with tempfile.TemporaryDirectory() as root, patch.object(usage, "CLAUDE_DIR", root):
@@ -183,13 +207,16 @@ class DashboardTests(unittest.TestCase):
         stats = usage.finish_stats(usage.empty_stats(7))
         for width in (35, 40, 64, 74, 80, 110):
             with self.subTest(width=width), contextlib.redirect_stdout(io.StringIO()) as out:
-                usage.print_dashboard(((12, 3600, "Live"), stats),
-                                      ((100, 86400, "Live"), stats), width)
+                usage.print_dashboard(
+                    (("Pro", [("7d", 12, 3600)], "Live"), stats),
+                    (("Team", [("5h", 40, 600), ("7d", 100, 86400)], "Live"), stats), width)
                 text = out.getvalue()
                 self.assertIn("88.0% left", text)
-                self.assertIn("0.0% left", text)
-                self.assertIn("Claude Code", text)
-                self.assertNotIn("5h", text)
+                self.assertIn("No 5h limit", text)
+                self.assertIn("Pro · Live", text)
+                self.assertIn("5h  60.0% left", text)
+                self.assertIn("7d  0.0% left", text)
+                self.assertIn("Team · Live", text)
                 self.assertNotIn("\033", text)
                 self.assertRegex(text, "[\u2801-\u28ff]")
                 self.assertLessEqual(max(map(len, text.splitlines())), width)
@@ -197,13 +224,15 @@ class DashboardTests(unittest.TestCase):
     def test_missing_codex_login_does_not_hide_claude(self):
         stats = usage.finish_stats(usage.empty_stats(7))
         with patch.object(usage, "fetch_codex_usage", side_effect=RuntimeError), \
+             patch.object(usage, "CLAUDE_CONFIG", "/nonexistent/.claude.json"), \
              patch.object(usage, "fetch_claude_usage", return_value={"seven_day": {"utilization": 34}}), \
              patch.object(usage, "local_token_stats", return_value=stats), \
              patch.object(usage, "claude_token_stats", return_value=stats), \
              patch("sys.argv", ["tokens"]), contextlib.redirect_stdout(io.StringIO()) as out:
             usage.main()
         self.assertIn("66.0% left", out.getvalue())
-        self.assertIn("unavailable", out.getvalue())
+        self.assertIn("Limits unavailable", out.getvalue())
+        self.assertIn("No 5h limit", out.getvalue())
 
 
 if __name__ == '__main__':

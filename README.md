@@ -2,13 +2,13 @@
 
 # helpers
 
-**`tokens`: your weekly Codex and Claude Code quotas in the terminal**
+**`tokens`: your Codex and Claude Code usage limits in the terminal**
 
-Type `tokens` to see how much of each weekly allowance is left, when it resets,
-and how many tokens you used each day this week. It is one Python file with no
-dependencies.
+Type `tokens` to see your plan, how much of each usage limit is left, when it
+resets, and how many tokens you used each day this week. It is one Python file
+with no dependencies.
 
-![Schematic of the tokens report: a Codex panel and a Claude Code panel, each with the weekly allowance left, the time until reset, token totals and a line chart of tokens per day](docs/assets/preview.svg)
+![Schematic of the tokens report: a Codex panel and a Claude Code panel, each with its plan, its usage limits with the share left and the time until reset, token totals and a line chart of tokens per day](docs/assets/preview.svg)
 
 ## Install
 
@@ -25,20 +25,25 @@ Open a new terminal and run `tokens`.
 ## Usage
 
 ```text
-tokens                      show quotas, totals and the 7-day charts
+tokens                      show plan, limits, totals and the 7-day charts
 tokens --credits-total N    show used Codex credits as a share of N
 tokens --version
 NO_COLOR=1 tokens           show the report without colors
 ```
 
-At 74 columns or more the two panels sit side by side.
+Each panel shows the limits your plan actually has, as reported by the
+provider. With Claude Pro, Max or Team you see the 5-hour session limit and the
+weekly limit. With ChatGPT Pro, Codex currently reports only a weekly limit, so
+the panel says `No 5h limit`. If a provider changes its limits, the panel
+follows. At 74 columns or more the two panels sit side by side.
 
 ## Where the numbers come from
 
 | | Source |
 |---|---|
-| Codex quota | ChatGPT usage endpoint, using the login in `~/.codex/auth.json` |
-| Claude quota | `get_usage` request to the local `claude` binary, which sends no prompt; falls back to Claude Code's saved reading, marked `Cache` |
+| Codex plan and limits | ChatGPT usage endpoint, using the login in `~/.codex/auth.json` |
+| Claude limits | `get_usage` request to the local `claude` binary, which sends no prompt; falls back to Claude Code's saved reading, marked `Cache` |
+| Claude plan | the signed-in account in `~/.claude.json` |
 | Codex tokens | token counts in `~/.codex/sessions` |
 | Claude tokens | assistant messages in `~/.claude/projects` (input, output and cache tokens), each message counted once |
 
