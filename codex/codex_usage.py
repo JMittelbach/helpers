@@ -1,19 +1,27 @@
 #!/usr/bin/env python3
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import datetime as dt
 import glob
 import hashlib
 import json
-import os
 import math
+import os
+import shutil
+import subprocess
+import sys
 import tempfile
 import time
-import urllib.error
 import urllib.request
 
 AUTH_PATH = os.path.expanduser("~/.codex/auth.json")
 SESSIONS_DIR = os.path.expanduser("~/.codex/sessions")
+CLAUDE_DIR = os.path.expanduser(os.getenv("CLAUDE_CONFIG_DIR") or "~/.claude")
+CLAUDE_CONFIG = os.path.join(
+    CLAUDE_DIR if os.getenv("CLAUDE_CONFIG_DIR") else os.path.expanduser("~"),
+    ".claude.json",
+)
 CODEX_USAGE_URLS = (
     "https://chatgpt.com/backend-api/wham/usage",
     "https://chatgpt.com/backend-api/api/codex/usage",
@@ -47,15 +55,6 @@ def quota_bar(percent, width=30):
     percent = max(0.0, min(100.0, float(percent)))
     filled = round(width * percent / 100.0)
     return "[" + "█" * filled + "░" * (width - filled) + "]"
-
-
-def day_bar(value, max_value, width=30):
-    if max_value <= 0:
-        filled = 0
-    else:
-        filled = round(width * value / max_value)
-
-    return "█" * filled + "░" * (width - filled)
 
 
 def get_header(headers, name):
@@ -231,16 +230,15 @@ def credit_reference(balance, account_id, cache_path):
     if not account_id:
         return None
     key = hashlib.sha256(str(account_id).encode()).hexdigest()
-    try:
-        with open(cache_path, encoding="utf-8") as handle:
-            saved = json.load(handle)
-        if not isinstance(saved, dict):
-            saved = {}
-    except (OSError, ValueError):
-        saved = {}
+    saved = read_json(cache_path)
     previous = finite_number(saved.get(key))
     reference = max(balance, previous or 0)
     saved[key] = reference
+    if save_json(cache_path, saved):
+        return reference
+
+
+def save_json(cache_path, saved):
     directory = os.path.dirname(os.path.abspath(cache_path))
     temporary = None
     try:
@@ -254,27 +252,27 @@ def credit_reference(balance, account_id, cache_path):
     finally:
         if temporary and os.path.exists(temporary):
             os.unlink(temporary)
-    return reference
+    return True
 
 
-def print_credits(body, total=None, cache_path=None):
+def print_credits(body, total=None, cache_path=None, width=80):
     try:
         payload = json.loads(body) if isinstance(body, str) else body
     except (TypeError, ValueError):
         payload = None
     credits = payload.get("credits") if isinstance(payload, dict) else None
     if not isinstance(credits, dict):
-        print("Credits   not provided by Codex API")
+        print("Codex credits · not provided")
         return
     if credits.get("unlimited") is True:
-        print("Credits   unlimited")
+        print("Codex credits · unlimited")
         return
     balance = finite_number(credits.get("balance"))
     if balance is None:
         if first_value(credits, "has_credits", "hasCredits") is False:
             balance = 0.0
         else:
-            print("Credits   balance not provided by Codex API")
+            print("Codex credits · not provided")
             return
     reference = total
     if reference is None:
@@ -282,9 +280,16 @@ def print_credits(body, total=None, cache_path=None):
         reference = credit_reference(max(0, balance), payload.get("account_id"), cache_path)
     if reference is not None and reference > 0:
         percent = max(0.0, min(100.0, (1 - balance / reference) * 100))
-        print(f"Credits   {quota_bar(percent)}  {percent:5.1f}% used  |  {balance:,.2f} credits remaining")
+        label = f"Codex {balance:,.2f} credits remaining"
+        detail = f"{percent:.1f}% used"
+        if width >= len(label) + len(detail) + 34:
+            print(f"{label} {quota_bar(percent)} {detail}")
+        elif width >= len(label) + len(detail) + 3:
+            print(f"{label} · {detail}")
+        else:
+            print(f"Codex · {balance:,.2f} credits\n{detail}")
     else:
-        print(f"Credits   {balance:,.2f} credits remaining  |  percentage unavailable (no reference total)")
+        print(f"Codex · {balance:,.2f} credits remaining\npercentage unavailable")
 
 
 def read_auth():
@@ -294,7 +299,9 @@ def read_auth():
     with open(AUTH_PATH, "r", encoding="utf-8") as handle:
         auth = json.load(handle)
 
-    tokens = auth.get("tokens", {})
+    tokens = first_value(auth, "tokens") or {}
+    if not isinstance(auth, dict) or not isinstance(tokens, dict):
+        raise RuntimeError("Invalid Codex login")
 
     access_token = (
         tokens.get("access_token")
@@ -330,7 +337,6 @@ def auth_headers(access_token, account_id):
 
 def fetch_codex_usage():
     access_token, account_id = read_auth()
-    last_error = None
 
     for url in CODEX_USAGE_URLS:
         request = urllib.request.Request(
@@ -340,18 +346,13 @@ def fetch_codex_usage():
         )
 
         try:
-            with urllib.request.urlopen(request, timeout=30) as response:
+            with urllib.request.urlopen(request, timeout=6) as response:
                 body = response.read().decode("utf-8", errors="replace")
                 return response.status, dict(response.headers), body
 
-        except urllib.error.HTTPError as error:
-            body = error.read().decode("utf-8", errors="replace")
-            last_error = f"GET {url} failed: HTTP {error.code}: {body[:500]}"
-
-        except Exception as error:
-            last_error = f"GET {url} failed: {error}"
-
-    return "failed", {}, last_error
+        except (OSError, ValueError):
+            continue
+    return "failed", {}, None
 
 
 def parse_time(value):
@@ -469,161 +470,324 @@ def extract_token_count(obj):
     return token_total_from_usage(usage)
 
 
-def local_token_stats(days=7):
-    files = glob.glob(os.path.join(SESSIONS_DIR, "**", "*.jsonl"), recursive=True)
-
-    now = dt.datetime.now()
-    today = now.date()
-
-    start_date = today - dt.timedelta(days=days - 1)
-    start_dt = dt.datetime.combine(start_date, dt.time.min)
-    five_hours_ago = now - dt.timedelta(hours=5)
-
-    daily = {
-        start_date + dt.timedelta(days=i): 0
-        for i in range(days)
+def empty_stats(days):
+    today = dt.date.today()
+    return {
+        "all_time": 0,
+        "daily": {today - dt.timedelta(days=i): 0 for i in reversed(range(days))},
     }
 
-    all_time_total = 0
-    today_total = 0
-    last_5h_total = 0
-    week_total = 0
-    event_count = 0
 
-    for path in files:
-        previous_total = 0
+def finish_stats(stats):
+    stats["today"] = stats["daily"].get(dt.date.today(), 0)
+    stats["last_7d"] = sum(stats["daily"].values())
+    return stats
 
+
+def codex_session_days(path):
+    previous = 0
+    totals = {}
+    with open(path, "rb") as handle:
+        for line in handle:
+            # Skip potentially very large tool results and images before decoding.
+            if b'"token_count"' not in line:
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            current = extract_token_count(obj) if isinstance(obj, dict) else None
+            if current is None or current < 0:
+                continue
+            delta = current - previous if current >= previous else current
+            previous = current
+            if delta:
+                day = event_time(obj, path).date().isoformat()
+                totals[day] = totals.get(day, 0) + delta
+    return totals
+
+
+def read_json(path):
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def local_token_stats(days=7):
+    stats = empty_stats(days)
+    # Session logs can be many GB. Reuse daily totals only for unchanged files.
+    cache_path = os.path.expanduser("~/.cache/codex-usage/daily-v1.json")
+    cached = read_json(cache_path)
+    updated = {}
+    for path in glob.iglob(os.path.join(SESSIONS_DIR, "**", "*.jsonl"), recursive=True):
         try:
-            with open(path, "r", encoding="utf-8") as handle:
+            stat = os.stat(path)
+            key = f"{stat.st_dev}:{stat.st_ino}:{stat.st_size}:{stat.st_mtime_ns}"
+            totals = cached.get(key)
+            if not isinstance(totals, dict) or not all(
+                isinstance(n, int) and n >= 0 for n in totals.values()
+            ):
+                totals = codex_session_days(path)
+        except OSError:
+            continue
+        updated[key] = totals
+        stats["all_time"] += sum(totals.values())
+        for day in stats["daily"]:
+            stats["daily"][day] += totals.get(day.isoformat(), 0)
+    if updated != cached:
+        save_json(cache_path, updated)
+    return finish_stats(stats)
+
+
+def claude_binary():
+    binary = shutil.which("claude")
+    if binary:
+        return binary
+    # VS Code ships its own CLI even if the user never installed one on PATH.
+    pattern = "~/.vscode/extensions/anthropic.claude-code-*/resources/native-binary/claude"
+    candidates = glob.glob(os.path.expanduser(pattern))
+    return max((p for p in candidates if os.access(p, os.X_OK)),
+               key=os.path.getmtime, default=None)
+
+
+def fetch_claude_usage():
+    binary = claude_binary()
+    if not binary:
+        return None
+    # A control message only. No user turn, tools, project settings or saved session.
+    command = [
+        binary, "-p", "--input-format", "stream-json", "--output-format", "stream-json",
+        "--verbose", "--no-session-persistence", "--strict-mcp-config", "--tools", "",
+        "--settings", '{"disableAllHooks":true}', "--setting-sources", "user",
+    ]
+    request = {
+        "type": "control_request", "request_id": "tokens",
+        "request": {"subtype": "get_usage", "skip_behaviors": True},
+    }
+    result = subprocess.run(
+        command, input=json.dumps(request) + "\n", capture_output=True, text=True,
+        cwd=os.path.expanduser("~"), timeout=10, check=True,
+    )
+    for line in result.stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if first_value(event, "type") != "control_response":
+            continue
+        reply = event.get("response")
+        if (first_value(reply, "request_id") == "tokens"
+                and reply.get("subtype") == "success"):
+            return first_value(reply.get("response"), "rate_limits")
+    return None
+
+
+def claude_week(limits, source):
+    window = first_value(limits, "seven_day")
+    entries = first_value(limits, "limits")
+    if not window and isinstance(entries, list):
+        window = next((item for item in entries
+                       if first_value(item, "kind") == "weekly_all"), None)
+    used = finite_number(first_value(window, "utilization", "percent"))
+    precise = finite_number(first_value(window, "utilization_precise", "percent_precise"))
+    if precise is not None and (used is None or used < 100):
+        used = precise
+    if used is None or used < 0:
+        return None, None, "No weekly data"
+    reset = first_value(window, "resets_at")
+    if not reset:
+        return used, None, source
+    try:
+        until = dt.datetime.fromisoformat(reset.replace("Z", "+00:00")).timestamp()
+    except (AttributeError, ValueError, OverflowError, OSError):
+        return None, None, "Check /usage"
+    remaining = until - time.time()
+    if remaining <= 0:
+        return None, None, "Check /usage"
+    return used, remaining, source
+
+
+def claude_quota():
+    try:
+        limits = fetch_claude_usage()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        limits = None
+    if isinstance(limits, dict):
+        return claude_week(limits, "Live")
+
+    # Only use a saved reading for the signed-in account and current week.
+    config = read_json(CLAUDE_CONFIG)
+    account = first_value(config.get("oauthAccount"), "accountUuid")
+    snapshot = config.get("cachedUsageUtilization")
+    if not account:
+        return None, None, "Check login"
+    if account != first_value(snapshot, "accountUuid"):
+        return None, None, "Check /usage"
+    fetched = finite_number(snapshot.get("fetchedAtMs"))
+    if not fetched or not 0 <= time.time() - fetched / 1000 < 7 * 86400:
+        return None, None, "Check /usage"
+    stamp = dt.datetime.fromtimestamp(fetched / 1000).strftime("%d.%m %H:%M")
+    return claude_week(snapshot.get("utilization"), f"Cache {stamp}")
+
+
+def claude_token_stats(days=7):
+    stats = empty_stats(days)
+    messages = {}
+    pattern = os.path.join(CLAUDE_DIR, "projects", "**", "*.jsonl")
+    for path in glob.iglob(pattern, recursive=True):
+        try:
+            with open(path, "rb") as handle:
                 for line in handle:
+                    if b'"usage"' not in line:
+                        continue
                     try:
                         obj = json.loads(line)
-                    except Exception:
+                    except ValueError:
                         continue
-
-                    current_total = extract_token_count(obj)
-                    if current_total is None:
+                    if not isinstance(obj, dict) or obj.get("type") != "assistant":
                         continue
-
-                    delta = current_total - previous_total
-                    if delta < 0:
-                        delta = current_total
-
-                    previous_total = current_total
-
-                    if delta <= 0:
+                    message = obj.get("message")
+                    usage = first_value(message, "usage")
+                    key = first_value(message, "id") or obj.get("requestId") or obj.get("uuid")
+                    if not isinstance(usage, dict) or not isinstance(key, str):
                         continue
-
-                    timestamp = event_time(obj, path)
-                    date_key = timestamp.date()
-
-                    all_time_total += delta
-                    event_count += 1
-
-                    if timestamp >= five_hours_ago:
-                        last_5h_total += delta
-
-                    if timestamp >= start_dt:
-                        week_total += delta
-
-                        if date_key in daily:
-                            daily[date_key] += delta
-
-                        if date_key == today:
-                            today_total += delta
-
-        except Exception:
+                    total = sum(max(0, as_int(usage.get(k)) or 0) for k in (
+                        "input_tokens", "output_tokens", "cache_read_input_tokens",
+                        "cache_creation_input_tokens",
+                    ))
+                    # One Claude response may be logged once per content block.
+                    if total > messages.get(key, (0, None))[0]:
+                        messages[key] = total, event_time(obj, path).date()
+        except OSError:
             continue
-
-    return {
-        "all_time": all_time_total,
-        "today": today_total,
-        "last_5h": last_5h_total,
-        "last_7d": week_total,
-        "daily": daily,
-        "events": event_count,
-        "files": len(files),
-    }
+    for total, day in messages.values():
+        stats["all_time"] += total
+        if day in stats["daily"]:
+            stats["daily"][day] += total
+    return finish_stats(stats)
 
 
-def print_quota(label, used_percent, reset_seconds):
-    if used_percent is None:
-        print(f"{label:<9} not provided by Codex API")
-        return
-
-    left_percent = max(0.0, 100.0 - used_percent)
-
-    print(
-        f"{label:<9} {quota_bar(used_percent)}  "
-        f"{used_percent:5.1f}% used  |  {left_percent:5.1f}% left  |  reset in {fmt_duration(reset_seconds)}"
-    )
+CHAT = (" ▄██████▄ ", "██ ▀ ▀ ▀██", " ▀█▀▀▀▀▀  ", " ▀        ")
+CLOUD = ("    ▄██▄  ", " ▄███  ██▄", "██  ✳    █", " ▀▀▀▀▀▀▀▀ ")
+MINT, PEACH = 79, 209
 
 
-def print_token_summary(stats):
-    last_7d = stats["last_7d"]
-
-    today_share = (stats["today"] / last_7d * 100.0) if last_7d > 0 else 0.0
-    last_5h_share = (stats["last_5h"] / last_7d * 100.0) if last_7d > 0 else 0.0
-
-    print(f"Today              {fmt_int(stats['today'])} tokens  ({today_share:.1f}% of local 7d usage)")
-    print(f"Last 5h            {fmt_int(stats['last_5h'])} tokens  ({last_5h_share:.1f}% of local 7d usage)")
-    print(f"Last 7d            {fmt_int(stats['last_7d'])} tokens")
-    print(f"All local logged   {fmt_int(stats['all_time'])} tokens")
+def compact(n):
+    for scale, suffix in ((1e12, "T"), (1e9, "B"), (1e6, "M"), (1e3, "k")):
+        if n >= scale * 0.9995:
+            ratio = n / scale
+            return (f"{ratio:.1f}" if ratio < 9.95 else f"{ratio:.0f}") + suffix
+    return str(n)
 
 
-def print_daily_chart(daily):
+def line_chart(daily, spacing, height=4):
+    """Draw a connected line, using each Braille character as a 2 by 4 grid."""
+    if not daily:
+        return []
+    width = spacing * len(daily)
+    pixels = [[0] * width for _ in range(height)]
+    bits = ((1, 2, 4, 64), (8, 16, 32, 128))
+    peak = max(daily.values()) or 1
+    bottom = 4 * height - 2
+    previous = None
+    for i, count in enumerate(daily.values()):
+        x = i * 2 * spacing + spacing - 1
+        y = bottom - round(count / peak * (bottom - 1))
+        if previous:
+            x0, y0 = previous
+            steps = max(x - x0, abs(y - y0))
+            for step in range(steps + 1):
+                u = x0 + round(step * (x - x0) / steps)
+                v = y0 + round(step * (y - y0) / steps)
+                pixels[v // 4][u // 2] |= bits[u % 2][v % 4]
+        for u in (x, x + 1):
+            for v in (y - 1, y, y + 1):
+                pixels[v // 4][u // 2] |= bits[u % 2][v % 4]
+        previous = x, y
+
+    lines = ["".join(chr(0x2800 + p) if p else " " for p in row) for row in pixels]
+    lines.append("".join(day.strftime("%a")[:3].center(spacing) for day in daily))
+    lines.append("".join(compact(n).center(spacing) for n in daily.values()))
+    return lines
+
+
+def panel(name, icon, quota, stats, spacing, shade, pad=False):
+    def row(text, accent=True, bold=False):
+        if pad:
+            text = text.ljust(width)
+        else:
+            text = text.rstrip()
+        if shade and accent and text.strip():
+            emphasis = "1;" if bold else ""
+            return f"\033[{emphasis}38;5;{shade}m{text}\033[0m"
+        return text
+
+    used, reset, source = quota
+    width = 7 * spacing
+    if finite_number(used) is None:
+        left = "7d   unavailable"
+        countdown = ""
+    else:
+        left = f"7d   {max(0, min(100, 100 - used)):.1f}% left"
+        countdown = f"Reset {fmt_duration(reset)}" if reset is not None else ""
+    header = (name, left, countdown, source)
+    lines = [row(f"{art}  {text}", bold=i < 2)
+             for i, (art, text) in enumerate(zip(icon, header))]
+    lines.extend([row(""), row("Local tokens used ".ljust(width, "─"))])
+    for label, key in (("Today", "today"), ("Last 7d", "last_7d"), ("All time", "all_time")):
+        text = label + fmt_int(stats[key]).rjust(width - len(label))
+        lines.append(row(text, accent=key == "last_7d", bold=True))
+    lines.extend([row(""), row("Last 7d · tokens / day ".ljust(width, "─"))])
+    chart = line_chart(stats["daily"], spacing)
+    lines.extend(row(text) for text in chart[:-2])
+    lines.extend(row(text, accent=False) for text in chart[-2:])
+    return lines
+
+
+def print_dashboard(codex, claude, width):
+    color = sys.stdout.isatty() and "NO_COLOR" not in os.environ and os.getenv("TERM") != "dumb"
+    spacing = 6 if width >= 88 else 5 if width >= 35 else 4
+    alongside = width >= 74
+    first = panel("ChatGPT / Codex", CHAT, *codex, spacing, color and MINT, pad=alongside)
+    second = panel("Claude Code", CLOUD, *claude, spacing, color and PEACH)
     print()
-    print("Last 7 days")
-    print("=" * 86)
+    if alongside:
+        for a, b in zip(first, second):
+            print(a + "  │ " + b)
+    else:
+        print("\n".join(first + [""] + second))
 
-    max_value = max(daily.values()) if daily else 0
 
-    for date_key, tokens in daily.items():
-        print(
-            f"{date_key.strftime('%a')} {date_key.strftime('%Y-%m-%d')}  "
-            f"{day_bar(tokens, max_value)}  {fmt_int(tokens)}"
-        )
+def codex_quota():
+    try:
+        status, headers, body = fetch_codex_usage()
+    except (OSError, RuntimeError, ValueError):
+        status, headers, body = "failed", {}, None
+    if status != 200:
+        return (None, None, "Login / network"), None
+    used, reset = parse_quota_payload(body, headers).get("7d", (None, None))
+    return (used, reset, "Live" if finite_number(used) is not None else "No weekly data"), body
 
 
 def main():
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description="Weekly quotas and local token history")
     parser.add_argument("--credits-total", type=positive_number,
                         help="reference credit total for the used percentage")
     args = parser.parse_args()
-
-    _status, headers, usage_body = fetch_codex_usage()
-    quotas = parse_quota_payload(usage_body, headers)
-
-    stats = local_token_stats(days=7)
-
-    print()
-    print("Codex quota")
-    print("=" * 86)
-    for label in ("5h", "7d"):
-        used, reset = quotas.get(label, (None, None))
-        print_quota(label, used, reset)
-
-    for label, (used, reset) in quotas.items():
-        if label not in {"5h", "7d"}:
-            print_quota(label, used, reset)
-
-    print()
-    print("Codex credits")
-    print("=" * 86)
-    print_credits(usage_body, total=args.credits_total)
-
-    print()
-    print("Local tokens used")
-    print("=" * 86)
-    print_token_summary(stats)
-
-    print_daily_chart(stats["daily"])
-
-    if usage_body and all(used is None for used, _reset in quotas.values()):
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        codex = pool.submit(codex_quota)
+        claude = pool.submit(claude_quota)
+        codex_stats = local_token_stats()
+        claude_stats = claude_token_stats()
+    quota, body = codex.result()
+    width = shutil.get_terminal_size().columns
+    print_dashboard((quota, codex_stats), (claude.result(), claude_stats), width)
+    if body is not None:
         print()
-        print("Error:")
-        print(str(usage_body)[:800])
-
+        print_credits(body, total=args.credits_total, width=width)
     print()
 
 

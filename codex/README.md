@@ -1,93 +1,62 @@
-# codex usage helper
+# Weekly usage for Codex and Claude Code
 
-A small helper script that shows your Codex token usage:
-- local tokens from `~/.codex/sessions/*.jsonl`
-- if reachable: quota percentages/reset time and remaining credits from Codex's account usage endpoint
+Run `tokens` to see the percentage left in each account's weekly allowance,
+the time until reset, and two line charts of local token usage. The charts
+use separate scales so a quiet week in one tool stays readable alongside
+a busy week in the other. Each point has a weekday and a compact token count.
 
-## Files
+## Getting started
 
-- `codex_usage.py`: usage report
-- `Makefile`: quick commands
-- `install_alias.sh`: optional alias installer (`tokens`)
-
-## Quick start
+Run from the repository root with Python 3 and the standard library.
 
 ```bash
 cd codex
 make run
 ```
 
-## Optional: set alias `tokens`
+To add the optional `tokens` alias, run `make install-alias` in this directory.
+Open a new shell or reload `~/.zshrc` or `~/.bashrc`. At 74 columns or more
+the two reports sit side by side. Set `NO_COLOR=1` to disable ANSI colors.
 
-```bash
-cd codex
-make install-alias
-```
+## Account quotas
 
-This writes the alias to:
-- `~/.zshrc` for zsh
-- `~/.bashrc` for bash
+- Codex uses the ChatGPT account in `~/.codex/auth.json`. Check the login with
+  `codex login status` and sign in with `codex login` if needed.
+- Claude Code handles its own login. The helper uses `claude` on PATH or the
+  binary bundled with the local VS Code extension. It sends a `get_usage`
+  control request without a prompt. The helper reads the overall `seven_day`
+  window. A timestamp marked `Cache` identifies Claude Code's saved reading
+  for the same account if the live lookup fails. Check `/usage` in Claude
+  Code if no weekly reading is available. Custom profiles can use
+  `CLAUDE_CONFIG_DIR`.
+- Weekly quotas come from the providers as percentages. Exact remaining token
+  counts cannot be inferred from local token totals.
 
-Then reload your shell config if needed:
+## Local history
 
-```bash
-source ~/.zshrc
-# or
-source ~/.bashrc
-```
+The charts cover today and the six preceding calendar days in local time.
+The totals cover all sessions in the local directories, including other
+accounts that share those directories. These dates can differ from the
+account reset windows.
 
-## Check login (Codex CLI)
+- Codex totals use cumulative token deltas from `~/.codex/sessions`.
+  The first scan can take a while. Daily counts and file metadata for
+  unchanged logs are reused from `~/.cache/codex-usage/daily-v1.json`.
+- Claude totals use assistant messages from `~/.claude/projects`, including
+  input, output, cache reads and cache writes. Repeated content blocks
+  for one message count once.
 
-```bash
-codex login status
-```
+## Codex credits
 
-Typical output:
+The separate credit balance uses the highest observed balance per account
+as a reference for the percentage used. The first positive reading starts
+at 0% used and a top-up can raise the reference. The helper saves balances
+by hashed account identifier in `~/.cache/codex-usage/credits.json`.
 
-```text
-Logged in using ChatGPT
-```
+Use `tokens --credits-total 100000` to supply a known total for one run
+without updating the reference. If there is no positive reference, only
+the balance is available.
 
-If not logged in:
+## Offline tests
 
-```bash
-codex login
-```
-
-## Example output
-
-```text
-Codex quota
-======================================================================================
-5h        no quota data
-
-7d        no quota data
-
-Local tokens used
-======================================================================================
-Total local  ██████████████████████████████  3.549.977.180
-Today        █░░░░░░░░░░░░░░░░░░░░░░░░░░░░░  72.078.889
-Last 5h      █░░░░░░░░░░░░░░░░░░░░░░░░░░░░░  66.077.441
-Last 7d      █████░░░░░░░░░░░░░░░░░░░░░░░░░  586.914.314
-```
-
-Note: `no quota data` can appear when server access is currently unavailable. The
-quota request does not send a prompt and does not depend on the selected model.
-
-## Remaining credits
-
-`tokens` also shows the live credit balance and a used-percentage bar.
-The usage endpoint supplies a balance, but no original credit total. By default,
-the reference is the highest balance observed by this helper for the account,
-saved in `~/.cache/codex-usage/credits.json` (hashed account identifiers, no login
-secrets). The first observation starts at 0% used; this is not a purchased-total
-or subscription-quota percentage. Later top-ups raise the reference if needed.
-The reference is tracked internally and is not printed in the report.
-
-To use a known total instead, run `tokens --credits-total 100000`. This does not
-change the saved reference. The used percentage is clamped to 0–100%; a balance above the total
-displays 0% used with an empty bar. Unlimited, missing, and zero balances are handled explicitly;
-if no positive reference can be stored or determined, only the balance is shown.
-
-Run the offline tests with `python3 -B -m unittest discover -s codex -p 'test_*.py'`
-from the repository root.
+From the repository root run `python3 -B -m unittest discover -s codex -p 'test_*.py'`.
